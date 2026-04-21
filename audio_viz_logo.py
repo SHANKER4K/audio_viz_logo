@@ -10,19 +10,13 @@ import cv2
 from scipy import signal
 import librosa
 import os
+import subprocess
 from pathlib import Path
 
 class AudioVisualizerWithLogo:
     def __init__(self, audio_path, logo_path, output_path="output.mp4", fps=60, resolution=(1280, 720)):
         """
         Initialize the visualizer with cava-like smoothing
-        
-        Args:
-            audio_path: Path to audio file
-            logo_path: Path to logo image
-            output_path: Output video file path
-            fps: Frames per second (higher = smoother)
-            resolution: (width, height)
         """
         self.audio_path = audio_path
         self.logo_path = logo_path
@@ -32,6 +26,9 @@ class AudioVisualizerWithLogo:
         self.center_x = self.width // 2
         self.center_y = self.height // 2
         
+        # The exact radius of the central logo. Bars will be adjacent to this.
+        self.logo_radius = int(min(self.width, self.height) * 0.25) # ~180px for 720p
+        
         # Load audio
         print(f"Loading audio from {audio_path}...")
         self.audio_data, self.sr = librosa.load(audio_path, sr=22050)  # Standard rate
@@ -40,17 +37,19 @@ class AudioVisualizerWithLogo:
         
         # Load logo
         print(f"Loading logo from {logo_path}...")
-        self.logo = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
-        if self.logo is None:
+        original_logo = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
+        if original_logo is None:
             raise FileNotFoundError(f"Logo not found: {logo_path}")
+            
+        # Ensure logo has alpha channel
+        if len(original_logo.shape) < 3 or original_logo.shape[2] == 3:
+            original_logo = cv2.cvtColor(original_logo, cv2.COLOR_BGR2BGRA)
+            
+        # 1. Create the cinematic blurred background FIRST using the original square/rectangular logo
+        self.create_cinematic_background(original_logo)
         
-        # Resize logo
-        max_logo_size = min(self.width, self.height) * 0.22
-        scale = max_logo_size / max(self.logo.shape[0], self.logo.shape[1])
-        new_w = int(self.logo.shape[1] * scale)
-        new_h = int(self.logo.shape[0] * scale)
-        self.logo = cv2.resize(self.logo, (new_w, new_h), interpolation=cv2.INTER_AREA)
-        self.logo = self.make_circular_logo(self.logo)
+        # 2. Process the foreground logo (resize and make perfectly circular)
+        self.logo = self.process_foreground_logo(original_logo)
         
         # Compute smooth frequency response
         print("Computing audio features (this may take a moment)...")
@@ -59,6 +58,70 @@ class AudioVisualizerWithLogo:
         # Smoothing buffers (like cava)
         self.freq_buffer = np.zeros(64)
         self.freq_smoothing = 0.2  # Lower = smoother falloff
+        
+    def create_cinematic_background(self, logo):
+        """Creates a highly blurred, vignetted background from the logo colors"""
+        # Extract RGB channels (ignore alpha for background)
+        bg = logo[:, :, :3].copy()
+        
+        # Scale up to fill the screen (cover)
+        h, w = bg.shape[:2]
+        scale = max(self.width / w, self.height / h)
+        new_w, new_h = int(w * scale), int(h * scale)
+        bg = cv2.resize(bg, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
+        
+        # Crop to exact resolution from center
+        start_x = (new_w - self.width) // 2
+        start_y = (new_h - self.height) // 2
+        bg = bg[start_y:start_y+self.height, start_x:start_x+self.width]
+        
+        # Extreme Gaussian Blur (repeated for frosted glass effect)
+        for _ in range(3):
+            bg = cv2.GaussianBlur(bg, (0, 0), sigmaX=40, sigmaY=40)
+            
+        # Dim the background significantly so it's ambient
+        bg = cv2.convertScaleAbs(bg, alpha=0.35, beta=0)
+        
+        # Create a vignette mask
+        Y, X = np.ogrid[:self.height, :self.width]
+        dist_from_center = np.sqrt((X - self.center_x)**2 + (Y - self.center_y)**2)
+        max_dist = np.sqrt(self.center_x**2 + self.center_y**2)
+        
+        # Vignette gradient: 1.0 at center, 0.15 at edges
+        vignette = 1.0 - (dist_from_center / max_dist) * 0.85
+        vignette = np.clip(vignette, 0, 1)
+        
+        # Apply vignette
+        for c in range(3):
+            bg[:, :, c] = (bg[:, :, c] * vignette).astype(np.uint8)
+            
+        self.base_background = bg.astype(np.uint8)
+
+    def process_foreground_logo(self, logo):
+        """Resizes the logo to exactly match the radius and applies a smooth circular mask"""
+        size = self.logo_radius * 2
+        
+        # Crop logo to square first to avoid stretching
+        h, w = logo.shape[:2]
+        min_dim = min(h, w)
+        sy = (h - min_dim) // 2
+        sx = (w - min_dim) // 2
+        square_logo = logo[sy:sy+min_dim, sx:sx+min_dim].copy()
+        
+        # Resize to final dimension
+        logo_resized = cv2.resize(square_logo, (size, size), interpolation=cv2.INTER_AREA)
+        
+        # Create a high-quality circular mask with anti-aliasing
+        mask = np.zeros((size, size), dtype=np.uint8)
+        cv2.circle(mask, (size // 2, size // 2), (size // 2) - 2, 255, -1)
+        mask = cv2.GaussianBlur(mask, (5, 5), 0) # Smooth edges
+        
+        # Apply mask to alpha channel
+        alpha = logo_resized[:, :, 3].astype(float)
+        mask_float = mask.astype(float) / 255.0
+        
+        logo_resized[:, :, 3] = (alpha * mask_float).astype(np.uint8)
+        return logo_resized
         
     def compute_frequencies(self):
         """Compute frequency bins for entire audio"""
@@ -80,49 +143,21 @@ class AudioVisualizerWithLogo:
         
         print(f"  Computed {self.mel_spec.shape[1]} frequency frames")
     
-    def make_circular_logo(self, logo):
-        """Convert logo to circular shape with smooth edges"""
-        h, w = logo.shape[:2]
-        size = max(h, w)
-        
-        mask = np.zeros((size, size), dtype=np.uint8)
-        cv2.circle(mask, (size // 2, size // 2), size // 2, 255, -1)
-        
-        if logo.shape[2] == 3:
-            logo = cv2.cvtColor(logo, cv2.COLOR_BGR2BGRA)
-        
-        logo_resized = cv2.resize(logo, (size, size), interpolation=cv2.INTER_AREA)
-        
-        alpha = logo_resized[:, :, 3].copy()
-        alpha = cv2.bitwise_and(alpha, mask)
-        alpha = cv2.GaussianBlur(alpha, (7, 7), 0)
-        
-        logo_resized[:, :, 3] = alpha
-        return logo_resized
-    
     def overlay_logo(self, frame, logo):
-        """Overlay circular logo with transparency"""
+        """Fast alpha blending for the logo"""
         h, w = logo.shape[:2]
         x1 = self.center_x - w // 2
         y1 = self.center_y - h // 2
         
-        x1_clip = max(0, x1)
-        y1_clip = max(0, y1)
-        x2_clip = min(self.width, x1 + w)
-        y2_clip = min(self.height, y1 + h)
+        # Slice alpha channel and normalize
+        alpha_logo = logo[:, :, 3] / 255.0
+        alpha_frame = 1.0 - alpha_logo
         
-        logo_x1 = max(0, -x1)
-        logo_y1 = max(0, -y1)
-        logo_x2 = logo_x1 + (x2_clip - x1_clip)
-        logo_y2 = logo_y1 + (y2_clip - y1_clip)
-        
-        if logo.shape[2] == 4:
-            alpha = logo[logo_y1:logo_y2, logo_x1:logo_x2, 3] / 255.0
-            for c in range(3):
-                frame[y1_clip:y2_clip, x1_clip:x2_clip, c] = (
-                    frame[y1_clip:y2_clip, x1_clip:x2_clip, c] * (1 - alpha) +
-                    logo[logo_y1:logo_y2, logo_x1:logo_x2, c] * alpha
-                )
+        for c in range(3):
+            frame[y1:y1+h, x1:x1+w, c] = (
+                alpha_logo * logo[:, :, c] +
+                alpha_frame * frame[y1:y1+h, x1:x1+w, c]
+            )
         return frame
     
     def get_smoothed_frequencies(self, frame_idx):
@@ -139,9 +174,8 @@ class AudioVisualizerWithLogo:
         
         return self.freq_buffer.copy()
     
-    def draw_circular_visualization(self, frame, frequencies, radius=170, num_bars=64, rotation=0):
-        """Draw ultra-smooth circular visualization"""
-        # Ensure we have 64 values
+    def draw_circular_visualization(self, frame, frequencies, radius, num_bars=64, rotation=0):
+        """Draw ultra-smooth circular visualization radiating from the EXACT edge of the logo"""
         if len(frequencies) < num_bars:
             frequencies = np.pad(frequencies, (0, num_bars - len(frequencies)))
         else:
@@ -154,36 +188,34 @@ class AudioVisualizerWithLogo:
             freq = frequencies[i]
             
             # Smooth bar scaling (cava-like)
-            bar_length = freq * 180 + 5  # 0-180 pixels based on frequency
+            bar_length = freq * 180 + 3
             
-            inner_r = radius
-            outer_r = radius + bar_length
+            # Starts EXACTLY at the logo radius + 2px gap to prevent overlap artifacts
+            inner_r = radius + 2
+            outer_r = inner_r + bar_length
             
             bar_x1 = int(self.center_x + inner_r * np.cos(angle))
             bar_y1 = int(self.center_y + inner_r * np.sin(angle))
             bar_x2 = int(self.center_x + outer_r * np.cos(angle))
             bar_y2 = int(self.center_y + outer_r * np.sin(angle))
             
-            # Smooth color transitions
+            # Cinematic Color transitions
             hue = int(180 * (i / num_bars))
-            saturation = int(180 + freq * 75)
-            value = int(120 + freq * 135)
+            saturation = int(100 + freq * 155)  # High saturation when loud
+            value = int(150 + freq * 105)       # Bright when loud
             
             color_hsv = np.uint8([[[hue, saturation, value]]])
             color_bgr = cv2.cvtColor(color_hsv, cv2.COLOR_HSV2BGR)[0][0]
             color = tuple(int(c) for c in color_bgr)
             
             # Variable thickness based on frequency
-            thickness = max(3, int(5 + freq * 5))
+            thickness = max(3, int(4 + freq * 6))
             cv2.line(frame, (bar_x1, bar_y1), (bar_x2, bar_y2), color, thickness)
             
             # Glow at bar ends for high frequencies
-            if freq > 0.4:
-                glow_radius = int(freq * 6)
+            if freq > 0.3:
+                glow_radius = int(freq * 7)
                 cv2.circle(frame, (bar_x2, bar_y2), glow_radius, color, -1)
-        
-        # Border circle
-        cv2.circle(frame, (self.center_x, self.center_y), radius, (80, 80, 100), 2)
         
         return frame
     
@@ -195,26 +227,30 @@ class AudioVisualizerWithLogo:
         print(f"Generating {self.total_frames} frames at {self.fps} FPS...")
         
         for frame_idx in range(self.total_frames):
-            # Gradient background
-            frame = np.zeros((self.height, self.width, 3), dtype=np.uint8)
-            for y in range(self.height):
-                val = int(15 * (1 - y / self.height))
-                frame[y, :] = [val, val, val + 5]
-            
-            # Get smoothed frequencies
             frequencies = self.get_smoothed_frequencies(frame_idx)
             
-            # Smooth rotation
-            rotation = 0
+            # --- The Magic: Audio-Reactive Background ---
+            # Take average of bass/low-mids (first 8 bins) to pulse the background
+            bass_intensity = np.mean(frequencies[:8])
             
-            # Draw visualization
-            frame = self.draw_circular_visualization(frame, frequencies, radius=165, num_bars=64, rotation=rotation)
+            # Calculate brightness multiplier (1.0 to 1.7 depending on bass)
+            pulse_mult = 1.0 + (bass_intensity * 0.7)
             
-            # Overlay logo
+            # Apply pulse to base background
+            if pulse_mult > 1.01:
+                frame = cv2.convertScaleAbs(self.base_background, alpha=pulse_mult, beta=0)
+            else:
+                frame = self.base_background.copy()
+            
+            # Draw visualization perfectly adjacent to the logo
+            # rotation = 0 as requested by user previously
+            frame = self.draw_circular_visualization(frame, frequencies, radius=self.logo_radius, num_bars=64, rotation=0)
+            
+            # Overlay the central logo
             frame = self.overlay_logo(frame, self.logo)
             
-            # Outer glow
-            cv2.circle(frame, (self.center_x, self.center_y), 168, (60, 60, 80), 1)
+            # A subtle inner shadow/ring to cleanly separate logo from bars
+            cv2.circle(frame, (self.center_x, self.center_y), self.logo_radius, (30, 30, 30), 2)
             
             out.write(frame)
             
@@ -226,13 +262,11 @@ class AudioVisualizerWithLogo:
         print(f"Video saved to {self.output_path}")
     
     def add_audio_to_video(self):
-        """Add audio track to video"""
-        import subprocess
-        
+        """Add audio track to video and compress to small size"""
         temp_video = "temp_no_audio.mp4"
         os.rename(self.output_path, temp_video)
         
-        print("Adding audio track...")
+        print("Adding audio track and compressing...")
         cmd = [
             'ffmpeg', '-i', temp_video, '-i', self.audio_path,
             '-c:v', 'libx264', '-crf', '26', '-preset', 'medium', '-pix_fmt', 'yuv420p',
